@@ -141,6 +141,9 @@ class ChunkWriter:
             raise ValueError("Enqueue timeout must be finite and nonnegative")
         started = time.monotonic()
         deadline = started + timeout
+        # Durations use perf_counter: on Windows time.monotonic ticks every
+        # ~16 ms, so a short wait would be recorded as 0.0 s.
+        wait_started = time.perf_counter()
         waited = False
         self.pending_block_samples = int(block.time_s.size)
         try:
@@ -170,7 +173,7 @@ class ChunkWriter:
         finally:
             self.pending_block_samples = 0
             if waited:
-                elapsed = time.monotonic()-started
+                elapsed = time.perf_counter()-wait_started
                 self.enqueue_wait_total_sec += elapsed
                 self.enqueue_wait_max_sec = max(self.enqueue_wait_max_sec, elapsed)
 
