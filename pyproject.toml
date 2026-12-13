@@ -25,7 +25,7 @@ dev = ["pytest"]
 [project.scripts]
 # `pai` resolves here after `pip install -e .`, so it works from any directory
 # in PowerShell without long paths. Subcommands: hardware / dashboard / archive.
-pai = "gpu_power_monitor.cli:main"
+pai = "gpu_power_monitor.cli:entry"
 
 [tool.setuptools.packages.find]
 include = ["gpu_power_monitor*"]

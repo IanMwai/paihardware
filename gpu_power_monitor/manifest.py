@@ -16,6 +16,7 @@ from .utils import STOP_FILE_NAME, atomic_replace_text, chunk_paths, open_chunk,
 
 
 MANIFEST_NAME = "manifest.json"
+_DIST_NAME = "pai-hardware"
 
 
 @dataclass
@@ -51,6 +52,10 @@ class RunManifest:
     stats: dict[str, Any] = field(default_factory=dict)
     archive: dict[str, Any] = field(default_factory=dict)
     sync: dict[str, Any] = field(default_factory=lambda: {"trigger_time": None, "workload": None})
+    # Code that produced the run: this package's git commit (and whether the
+    # checkout had local edits), plus the workload repo's version when the
+    # launcher exports PAI_WORKLOAD_VERSION. Provenance only.
+    software: dict[str, Any] = field(default_factory=dict)
 
 
 def create_manifest(run_dir: Path, config: AcquisitionConfig) -> RunManifest:
@@ -65,9 +70,43 @@ def create_manifest(run_dir: Path, config: AcquisitionConfig) -> RunManifest:
         channels=asdict(config.channels),
         scaling=asdict(config.scaling),
         processing=asdict(config.processing),
+        software=code_version(),
     )
     save_manifest(run_dir, manifest)
     return manifest
+
+
+def _git(repo: Path, *args: str) -> str | None:
+    import subprocess
+
+    try:
+        out = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout.strip() if out.returncode == 0 else None
+
+
+def code_version() -> dict[str, Any]:
+    """Git commit of the pipeline checkout and the workload version, if known."""
+    import os
+
+    repo = Path(__file__).resolve().parent.parent
+    info: dict[str, Any] = {}
+    commit = _git(repo, "rev-parse", "HEAD")
+    if commit:
+        info["pipeline_commit"] = commit
+        status = _git(repo, "status", "--porcelain", "--untracked-files=no")
+        info["pipeline_dirty"] = bool(status)
+    try:
+        from importlib.metadata import version
+
+        info["pipeline_version"] = version(_DIST_NAME)
+    except Exception:
+        pass
+    workload = os.environ.get("PAI_WORKLOAD_VERSION")
+    if workload:
+        info["workload_version"] = workload
+    return info
 
 
 def save_manifest(run_dir: Path, manifest: RunManifest | dict[str, Any]) -> None:

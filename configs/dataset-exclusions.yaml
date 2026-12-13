@@ -1,0 +1,6 @@
+# Runs left out of every dataset release, with the reason (shown in
+# excluded.csv). Add a line rather than deleting the run: the archive keeps
+# everything, the index decides what is published.
+g2_replay_qwen7b_azure2024_code_d1_24h_20261019_094253: >-
+  Azure code trace replayed at fleet rate against one GPU; the server was
+  saturated throughout, so the power trace does not reflect the traffic.

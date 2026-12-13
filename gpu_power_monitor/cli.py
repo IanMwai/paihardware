@@ -7,7 +7,11 @@ Two layers over the same underlying workflows:
       pai hardware [--simulate] [--test]  # start acquisition (headless by default)
       pai dashboard <run> [--replay]      # open a dashboard on a run
       pai archive push|copy|verify|status|cleanup|mark-archived <run>
-      pai runs list|promote|demote|delete [run]  # test runs vs archive-bound runs
+      pai archive push-ready              # push every waiting run (the scheduled task)
+      pai runs list [--all|--state S|--since D|--match T]  # short view by default
+      pai runs summary | clean [--yes] | promote|demote|delete <run>
+      pai status                          # who is measuring, campaign reservations, archive health
+      pai dataset index <folder>          # index.csv / partial.csv / excluded.csv from manifests
       pai fetch <run>                     # retry pulling NVML files from gamma
 
 * An interactive menu, shown when `pai` is run with no arguments.
@@ -44,6 +48,14 @@ def _output_root() -> Path:
     return _repo_root() / "output"
 
 
+def _state_dir() -> Path:
+    """Machine-wide state (active run, campaign reservation, archive health)."""
+    from gpu_power_monitor.activity import state_dir
+
+    return state_dir(_output_root())
+
+
+
 def _list_runs() -> list[Path]:
     """Run directories under output/ (archive-bound) and output/test/, newest first."""
     from gpu_power_monitor.utils import TEST_RUNS_SUBDIR
@@ -55,7 +67,11 @@ def _list_runs() -> list[Path]:
     test_root = root / TEST_RUNS_SUBDIR
     if test_root.is_dir():
         runs += [p for p in test_root.iterdir() if p.is_dir()]
-    return sorted(runs, key=lambda p: p.stat().st_mtime, reverse=True)
+    from gpu_power_monitor.runs_view import sort_runs
+
+    # Newest *start* first (from the run id): sorting by modification time made
+    # every archive status update move an old run to the top.
+    return sort_runs(runs)
 
 
 def _latest_run() -> Path | None:
@@ -189,6 +205,99 @@ def run_archive(command: str, run_dir: Path, **kwargs) -> int:
     return 0
 
 
+def run_push_ready(*, config_path: Path | None = None) -> int:
+    """`pai archive push-ready` - submit every run that is waiting to be archived.
+
+    Meant for an unattended sweep (the scheduled task from
+    deploy/windows/register-push-task.ps1): runs whose
+    manifest says ``ready_to_archive`` or ``push_failed`` are pushed, everything
+    else is left alone. Exit code is non-zero only if a push was attempted and
+    failed, so a quiet sweep with nothing to do is a success.
+    """
+    from gpu_power_monitor import globus_push
+    from gpu_power_monitor.config import load_config
+    from gpu_power_monitor.manifest import load_manifest
+
+    from gpu_power_monitor.activity import record_archive_health
+    from gpu_power_monitor.runs_view import triage_errored
+
+    config = load_config(config_path or _default_config())
+    gcfg = config.storage.globus
+    waiting = []
+    pending = []
+    for run in _list_runs():
+        # Errored runs that recorded a useful amount become partial runs and
+        # are archived like the rest; near-empty ones wait for `pai runs clean`.
+        if triage_errored(run) == "partial":
+            print(f"[INFO] {run.name}: errored after recording data - kept as a partial run and queued for archiving.")
+        try:
+            data = load_manifest(run)
+        except (FileNotFoundError, ValueError, OSError):
+            continue
+        kind = data.get("run_kind", "archive")
+        if kind == "test":
+            continue
+        if data.get("archive_status") == "transfer_pending":
+            pending.append(run)
+        if data.get("status") != "completed" and kind != "partial":
+            continue
+        if data.get("archive_status") in ("ready_to_archive", "push_failed"):
+            waiting.append(run)
+    if not waiting and not pending:
+        print("[INFO] No runs waiting to be archived.")
+        return 0
+    reason = globus_push.globus_unready_reason(gcfg)
+    if reason:
+        print(f"[ERROR] Cannot push: {reason}")
+        record_archive_health(_state_dir(), ok=False, reason=reason)
+        return 1
+    failures = 0
+    globus_problem = None
+    worked = False
+    for run in waiting:
+        try:
+            task_id = globus_push.push_run(run, gcfg, config.storage.archive_root)
+        except globus_push.GlobusUnavailable as exc:
+            failures += 1
+            globus_problem = globus_problem or str(exc)
+            print(f"[WARN] {run.name}: push failed: {exc}")
+            if exc.kind in ("session", "consent", "login", "network"):
+                remaining = len(waiting) - waiting.index(run) - 1
+                if remaining:
+                    print(f"[WARN] Skipping the other {remaining} run(s) until that is fixed.")
+                break
+            continue
+        except Exception as exc:
+            failures += 1
+            print(f"[WARN] {run.name}: push failed: {exc}")
+            continue
+        worked = True
+        print(f"[INFO] {run.name}: transfer submitted (Globus task {task_id}).")
+    # Keep transfer states current, so `pai runs list` shows archived runs
+    # without anyone opening the menu.
+    if globus_problem is None:
+        for run in pending:
+            try:
+                status = globus_push.check_task(run)
+            except globus_push.GlobusUnavailable as exc:
+                globus_problem = str(exc)
+                break
+            except Exception:
+                continue
+            worked = True
+            if status == "archived_verified":
+                print(f"[INFO] {run.name}: archived and verified.")
+            elif status == "push_failed":
+                print(f"[WARN] {run.name}: transfer FAILED - it will be retried on the next sweep.")
+    if globus_problem:
+        record_archive_health(_state_dir(), ok=False, reason=globus_problem)
+        return 1
+    if worked:
+        record_archive_health(_state_dir(), ok=True)
+    return 1 if failures else 0
+
+
+
 def run_fetch(run: str | Path, *, config_path: Path | None = None) -> int:
     """`pai fetch <run>` - pull (or re-pull) the run's NVML files from gamma.
 
@@ -265,28 +374,67 @@ def _relocate_run(run_dir: Path, *, test: bool) -> Path:
     return dest
 
 
-def run_runs(action: str, run: str | None) -> int:
-    """`pai runs` - list local runs, or manage the test-vs-archive split."""
-    from gpu_power_monitor.archive import delete_test_run, run_kind, set_run_kind
+def _run_entries() -> list:
+    from gpu_power_monitor.archive import run_kind
     from gpu_power_monitor.manifest import load_manifest
+    from gpu_power_monitor.runs_view import Entry, run_started
     from gpu_power_monitor.utils import runs_root
 
-    if action == "list":
-        runs = _list_runs()
-        if not runs:
-            print("[INFO] No runs found under output/.")
-            return 0
-        for r in runs:
-            note = ""
-            try:
-                is_test = run_kind(load_manifest(r)) == "test"
-            except (FileNotFoundError, ValueError, OSError):
-                is_test = None
-            if is_test is not None and r.parent.resolve() != runs_root(_output_root(), test=is_test).resolve():
+    entries = []
+    for r in _list_runs():
+        note = ""
+        try:
+            kind = run_kind(load_manifest(r))
+        except (FileNotFoundError, ValueError, OSError):
+            kind = None
+        if kind in ("test", "archive"):
+            is_test = kind == "test"
+            if r.parent.resolve() != runs_root(_output_root(), test=is_test).resolve():
                 fix = "demote" if is_test else "promote"
                 note = f'   <- folder mismatch, fix with: pai runs {fix} "{r.name}"'
-            print(f"  {r.name}   [{_archive_label(r)}]{note}")
+        entries.append(Entry(r, _archive_label(r), run_started(r), note))
+    return entries
+
+
+
+def run_runs(action: str, run: str | None, *, show_all: bool = False, state: str | None = None,
+             since: str | None = None, match: str | None = None, limit: int = 15, parts: int = 3,
+             yes: bool = False, older_than: float | None = None, tests: bool = False,
+             errored: bool = False) -> int:
+    """`pai runs` - list local runs, or manage the test-vs-archive split."""
+    import datetime as dt
+
+    from gpu_power_monitor.activity import archive_problem
+    from gpu_power_monitor.archive import delete_test_run, set_run_kind
+    from gpu_power_monitor.runs_view import filter_entries, render_list, render_summary
+
+    if action in ("list", "summary"):
+        problem = archive_problem(_state_dir())
+        if problem:
+            print(f"[WARN] {problem}")
+            print()
+        entries = _run_entries()
+        if not entries:
+            print("[INFO] No runs found under output/.")
+            return 0
+        if action == "summary":
+            for line in render_summary(entries, parts):
+                print(line)
+            return 0
+        since_dt = None
+        if since:
+            try:
+                since_dt = dt.datetime.fromisoformat(since)
+            except ValueError:
+                print(f"[ERROR] --since wants a date like 2026-11-13, got {since!r}")
+                return 2
+        filtered = bool(state or since or match)
+        chosen = filter_entries(entries, state=state, since=since_dt, match=match)
+        for line in render_list(chosen, show_all=show_all, limit=limit, filtered=filtered):
+            print(line)
         return 0
+    if action == "clean":
+        return _runs_clean(yes=yes, older_than=older_than, tests=tests, errored=errored)
     if not run:
         print(f"[ERROR] 'pai runs {action}' needs a run name.")
         return 1
@@ -311,6 +459,121 @@ def run_runs(action: str, run: str | None) -> int:
         print(f"[ERROR] {exc}")
         return 1
     return 0
+
+
+
+def _runs_clean(*, yes: bool, older_than: float | None, tests: bool, errored: bool) -> int:
+    """`pai runs clean` - old test runs and errored runs that recorded almost nothing."""
+    import shutil
+
+    from gpu_power_monitor.runs_view import ERRORED_GRACE_DAYS, TEST_MAX_AGE_DAYS, cleanup_candidates
+
+    if not tests and not errored:
+        tests = errored = True
+    candidates = cleanup_candidates(
+        _run_entries(), tests=tests, errored=errored,
+        test_age_days=older_than if older_than is not None else TEST_MAX_AGE_DAYS,
+        errored_age_days=older_than if older_than is not None else ERRORED_GRACE_DAYS,
+    )
+    if not candidates:
+        print("[INFO] Nothing to clean up.")
+        return 0
+    for entry, why in candidates:
+        print(f"  {entry.path.name}   ({why})")
+    if not yes:
+        print(f"[INFO] {len(candidates)} run(s) would be deleted. Re-run with --yes to delete them.")
+        return 0
+    failed = 0
+    for entry, _ in candidates:
+        try:
+            shutil.rmtree(entry.path)
+        except OSError as exc:
+            failed += 1
+            print(f"[WARN] Could not delete {entry.path.name}: {exc}")
+    print(f"[INFO] Deleted {len(candidates) - failed} run(s).")
+    return 1 if failed else 0
+
+
+
+def run_status(*, banner: bool = False) -> int:
+    """`pai status` - who is measuring, campaign reservations, archive health.
+
+    ``--banner`` (the login script) prints nothing at all when the DAQ is free
+    and archiving is healthy, so ordinary logins stay quiet.
+    """
+    from gpu_power_monitor.activity import status_lines
+
+    lines = status_lines(_state_dir(), include_idle=not banner)
+    if banner and lines:
+        print("--- PAI GPU power measurement " + "-" * 30)
+        for line in lines:
+            print(line)
+        print("-" * 60)
+        return 0
+    for line in lines:
+        print(line)
+    return 0
+
+
+
+def run_reserve(action: str, *, name: str | None, token: str | None, until: str | None,
+                hours: float | None, gpus: str | None, pid: int | None, operator: str | None) -> int:
+    """`pai reserve set|clear` - campaign-level reservation (used by pai-campaign)."""
+    import datetime as dt
+    import getpass
+
+    from gpu_power_monitor.activity import RunBlocked, clear_reservation, set_reservation
+
+    folder = _state_dir()
+    if action == "clear":
+        if clear_reservation(folder, token):
+            print("[INFO] Reservation cleared.")
+        else:
+            print("[INFO] No matching reservation.")
+        return 0
+    if not name or not token:
+        print("[ERROR] pai reserve set needs --name and --token.")
+        return 2
+    if hours is not None and until is None:
+        until = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=hours)).isoformat(timespec="seconds")
+    try:
+        operator = operator or getpass.getuser()
+    except Exception:
+        operator = operator or ""
+    try:
+        set_reservation(folder, name=name, token=token, until=until, operator=operator,
+                        gpus=gpus or "", pid=pid)
+    except (RunBlocked, OSError) as exc:
+        print(f"[ERROR] {exc}")
+        return 1
+    print(f"[INFO] Reserved for {name}" + (f" until {until}" if until else "") + ".")
+    return 0
+
+
+
+def run_dataset_index(root: Path, *, out: Path | None, exclusions: Path | None) -> int:
+    """`pai dataset index` - index.csv / partial.csv / excluded.csv from run manifests."""
+    from gpu_power_monitor.dataset import build_index, load_exclusions, write_index
+
+    root = Path(root)
+    if not root.is_dir():
+        print(f"[ERROR] No such folder: {root}")
+        return 1
+    if exclusions is None:
+        default = _repo_root() / "configs" / "dataset-exclusions.yaml"
+        exclusions = default if default.exists() else None
+    try:
+        tables = build_index(root, load_exclusions(exclusions))
+    except ValueError as exc:
+        print(f"[ERROR] {exc}")
+        return 1
+    written = write_index(tables, out or Path("dataset-index"))
+    print(f"[INFO] {len(tables['index'])} runs indexed, {len(tables['partial'])} partial, "
+          f"{len(tables['excluded'])} excluded.")
+    for path in written.values():
+        print(f"[INFO] Wrote {path}")
+    return 0
+
 
 
 def run_devices() -> int:
@@ -355,13 +618,12 @@ def run_hardware(
     port: int = 8000,
     config_path: Path | None = None,
     duration_sec: float | None = None,
+    during_campaign: bool = False,
 ) -> int:
     import dataclasses
-    import threading
 
-    from gpu_power_monitor.acquisition import acquire, with_measurement_name
+    from gpu_power_monitor.acquisition import with_measurement_name
     from gpu_power_monitor.config import load_config, select_gpus, select_nvml_gpus
-    from gpu_power_monitor.utils import runs_root, unique_run_dir
 
     config = with_measurement_name(
         load_config(config_path or _default_config()), name or auto_run_name(test=test)
@@ -380,6 +642,35 @@ def run_hardware(
         print(f"[INFO] Measuring: {', '.join(config.channels.labels)}")
     if test:
         config = dataclasses.replace(config, test_run=True)
+    if simulate:
+        return _hardware_body(config, simulate=True, display=display, test=test, port=port,
+                              duration_sec=duration_sec)
+
+    import getpass
+
+    from gpu_power_monitor.activity import RunBlocked, RunLock
+
+    try:
+        operator = getpass.getuser()
+    except Exception:
+        operator = ""
+    try:
+        with RunLock(_state_dir(), run_id=config.measurement_name, operator=operator,
+                     gpus=gpus or ",".join(config.channels.labels), test=test,
+                     during_campaign=during_campaign):
+            return _hardware_body(config, simulate=False, display=display, test=test, port=port,
+                                  duration_sec=duration_sec)
+    except RunBlocked as exc:
+        print(f"[ERROR] {exc}")
+        return 3
+
+
+def _hardware_body(config, *, simulate: bool, display: bool, test: bool, port: int,
+                   duration_sec: float | None) -> int:
+    import threading
+
+    from gpu_power_monitor.acquisition import acquire
+    from gpu_power_monitor.utils import runs_root, unique_run_dir
 
     if not display:
         # Acquisition in the foreground; Ctrl+C requests a clean stop.
@@ -453,7 +744,7 @@ def _auto_push(run_dir: Path, config) -> None:
     except (FileNotFoundError, ValueError):
         return
     if data.get("status") != "completed":
-        return  # errored or still-open runs are not archived
+        return  # errored or still-open runs: push-ready triages them (partial runs are archived)
     if data.get("run_kind", "archive") == "test":
         print(f'[INFO] Test run - kept local, not archived. Delete anytime with: pai runs delete "{run_dir.name}"')
         return
@@ -470,6 +761,10 @@ def _auto_push(run_dir: Path, config) -> None:
     except Exception as exc:
         print(f"[WARN] Archive push failed: {exc}")
         print(f"[INFO] Retry with: {retry_hint}")
+        if isinstance(exc, globus_push.GlobusUnavailable) and exc.kind in ("session", "consent", "login"):
+            from gpu_power_monitor.activity import record_archive_health
+
+            record_archive_health(_state_dir(), ok=False, reason=str(exc))
         return
     print(f"[INFO] Archive transfer submitted (Globus task {task_id}).")
     print("[INFO] Globus queues and retries while the cluster is down; "
@@ -499,8 +794,16 @@ def _archive_label(run: Path) -> str:
     except (FileNotFoundError, ValueError, OSError):
         return "no manifest"
     is_test = data.get("run_kind", "archive") == "test"
+    if data.get("run_kind") == "partial":
+        status = data.get("archive_status", "local_only")
+        recorded = data.get("partial", {}).get("recorded_seconds")
+        length = f", {recorded / 3600:.1f} h of data" if isinstance(recorded, (int, float)) and recorded >= 3600 \
+            else (f", {recorded / 60:.0f} min of data" if isinstance(recorded, (int, float)) else "")
+        return f"partial{length}, {_ARCHIVE_LABELS.get(status, status)}"
     if data.get("status") == "running":
         return "test run in progress" if is_test else "run in progress"
+    if data.get("status") == "interrupted":
+        return "run interrupted"
     if data.get("status") == "error":
         return "run errored"
     if is_test:
@@ -754,6 +1057,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_hw.add_argument("--port", type=int, default=8000, help="Dashboard port (with --display).")
     p_hw.add_argument("--config", help="Config YAML (default: configs/default.yaml).")
     p_hw.add_argument("--duration-sec", type=float, help="Optional finite duration for smoke tests.")
+    p_hw.add_argument(
+        "--during-campaign", action="store_true",
+        help="Start even though a campaign has reserved this machine (only for tests coordinated with "
+             "the campaign owner; the run still refuses if another run holds the DAQ).",
+    )
 
     p_dash = sub.add_parser("dashboard", help="Open a dashboard on a run.")
     p_dash.add_argument("run", help="Run directory under output/.")
@@ -764,8 +1072,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_dash.add_argument("--config", help="Config YAML (default: configs/default.yaml).")
 
     p_arch = sub.add_parser("archive", help="Archive or inspect a completed run.")
-    p_arch.add_argument("action", choices=["push", "copy", "verify", "status", "cleanup", "mark-archived"])
-    p_arch.add_argument("run", help="Run directory under output/.")
+    p_arch.add_argument(
+        "action",
+        choices=["push", "push-ready", "copy", "verify", "status", "cleanup", "mark-archived"],
+    )
+    p_arch.add_argument("run", nargs="?", help="Run directory under output/ (not needed for push-ready).")
     p_arch.add_argument("--archived-run-dir")
     p_arch.add_argument("--delete", action="store_true")
     p_arch.add_argument("--config", help="Config YAML (default: configs/default.yaml).")
@@ -776,8 +1087,41 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     p_runs = sub.add_parser("runs", help="List runs, or manage test runs vs archive-bound runs.")
-    p_runs.add_argument("action", choices=["list", "promote", "demote", "delete"])
-    p_runs.add_argument("run", nargs="?", help="Run directory or name (not needed for list).")
+    p_runs.add_argument("action", choices=["list", "summary", "clean", "promote", "demote", "delete"])
+    p_runs.add_argument("run", nargs="?", help="Run directory or name (not needed for list/summary/clean).")
+    p_runs.add_argument("--all", dest="show_all", action="store_true",
+                        help="list: every run (default: counts, runs needing attention, the 15 most recent).")
+    p_runs.add_argument("--state", choices=["running", "errored", "pending", "archived", "partial", "test"],
+                        help="list: only runs in this state.")
+    p_runs.add_argument("--since", help="list: runs started on or after this date (2026-11-13).")
+    p_runs.add_argument("--match", help="list: runs whose name contains this text.")
+    p_runs.add_argument("--limit", type=int, default=15, help="list: how many recent runs to show.")
+    p_runs.add_argument("--parts", type=int, default=3,
+                        help="summary: how many name parts form the campaign prefix (default 3).")
+    p_runs.add_argument("--tests", action="store_true", help="clean: test runs only.")
+    p_runs.add_argument("--errored", action="store_true", help="clean: near-empty errored runs only.")
+    p_runs.add_argument("--older-than", type=float,
+                        help="clean: minimum age in days (default 14 for test runs, 7 for errored runs).")
+    p_runs.add_argument("--yes", action="store_true", help="clean: actually delete (default: list only).")
+
+    sub.add_parser("status", help="Who is measuring, campaign reservations, archive health.").add_argument(
+        "--banner", action="store_true", help="Print nothing when idle and healthy (for login scripts).")
+
+    p_res = sub.add_parser("reserve", help="Reserve this machine for a campaign (used by pai-campaign).")
+    p_res.add_argument("action", choices=["set", "clear"])
+    p_res.add_argument("--name", help="Campaign name.")
+    p_res.add_argument("--token", help="Secret shared with the campaign's runs (PAI_RESERVATION_TOKEN).")
+    p_res.add_argument("--until", help="Expected end, ISO time.")
+    p_res.add_argument("--hours", type=float, help="Expected length, instead of --until.")
+    p_res.add_argument("--gpus", help="GPUs the campaign uses (shown to others).")
+    p_res.add_argument("--pid", type=int, help="Campaign process; the reservation lapses when it exits.")
+    p_res.add_argument("--operator", help="Who runs the campaign (default: your username).")
+
+    p_ds = sub.add_parser("dataset", help="Build the dataset index from a folder of runs.")
+    p_ds.add_argument("action", choices=["index"])
+    p_ds.add_argument("root", help="Folder holding run folders (e.g. /n/holylabs/lexie_lab/Lab/gpu_power_logs).")
+    p_ds.add_argument("--out", help="Where to write index.csv, partial.csv, excluded.csv (default: ./dataset-index).")
+    p_ds.add_argument("--exclusions", help="run_id: reason file (default: configs/dataset-exclusions.yaml).")
 
     p_fetch = sub.add_parser("fetch", help="Pull a run's NVML files from gamma (retry).")
     p_fetch.add_argument("run", help="Run directory under output/.")
@@ -807,6 +1151,7 @@ def main(argv: list[str] | None = None) -> int:
             port=args.port,
             config_path=Path(args.config) if args.config else None,
             duration_sec=args.duration_sec,
+            during_campaign=args.during_campaign,
         )
     if args.command == "dashboard":
         return run_dashboard(
@@ -818,6 +1163,10 @@ def main(argv: list[str] | None = None) -> int:
             config_path=Path(args.config) if args.config else None,
         )
     if args.command == "archive":
+        if args.action == "push-ready":
+            return run_push_ready(config_path=Path(args.config) if args.config else None)
+        if not args.run:
+            parser.error("archive: a run is required for this action")
         return run_archive(
             args.action,
             Path(args.run),
@@ -828,12 +1177,39 @@ def main(argv: list[str] | None = None) -> int:
             destination=Path(args.destination) if args.destination else None,
         )
     if args.command == "runs":
-        return run_runs(args.action, args.run)
+        return run_runs(args.action, args.run, show_all=args.show_all, state=args.state, since=args.since,
+                        match=args.match, limit=args.limit, parts=args.parts, yes=args.yes,
+                        older_than=args.older_than, tests=args.tests, errored=args.errored)
+    if args.command == "status":
+        return run_status(banner=args.banner)
+    if args.command == "reserve":
+        return run_reserve(args.action, name=args.name, token=args.token, until=args.until, hours=args.hours,
+                           gpus=args.gpus, pid=args.pid, operator=args.operator)
+    if args.command == "dataset":
+        return run_dataset_index(Path(args.root), out=Path(args.out) if args.out else None,
+                                 exclusions=Path(args.exclusions) if args.exclusions else None)
     if args.command == "fetch":
         return run_fetch(args.run, config_path=Path(args.config) if args.config else None)
     parser.print_help()
     return 1
 
 
+def entry() -> int:
+    """Console-script entry point: `pai ... | head` must not print a traceback."""
+    import os
+
+    try:
+        code = main()
+        sys.stdout.flush()
+        return code
+    except BrokenPipeError:
+        # Point stdout at devnull so the interpreter's final flush stays quiet.
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+        return 0
+
+
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(entry())

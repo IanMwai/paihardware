@@ -21,9 +21,12 @@ Start your workload separately on Gamma. When you're done, stop the recording wi
 ## Find your data
 
 ```powershell
-pai runs list
+pai runs list             # counts, runs needing a look, the 15 newest (--all for everything)
+pai runs summary          # one line per name prefix
 pai archive status latest
 ```
+
+Before you start, `pai status` shows whether someone else is recording; `pai hardware` refuses to start while another run holds the DAQ.
 
 Recordings are saved under `output/` by default, with test runs in `output/test/`. Data files are compressed CSVs (`.csv.gz`). A completed recording may still be waiting for its archive transfer.
 

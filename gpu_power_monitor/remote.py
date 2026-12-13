@@ -84,6 +84,13 @@ _INFO_COMMANDS = (
     "nvidia-smi --query-gpu=index,name,driver_version,vbios_version,power.limit --format=csv",
 )
 
+# Every compute process on the selected GPUs, polled alongside the power
+# samples. CUDA runs in Default compute mode and NVML is read-only, so nothing
+# stops someone else's job from sharing a measured GPU; this file is how the
+# dataset finds out afterwards (summarised into the manifest as gpu_processes).
+_APPS_QUERY = "timestamp,gpu_uuid,pid,process_name,used_memory"
+_APPS_INTERVAL_S = 2
+
 # One NVML sample per line; timestamp comes from gamma's clock (record both
 # clocks in the manifest so streams can be aligned in analysis).
 _NVML_QUERY = (
@@ -122,7 +129,12 @@ class NvmlLogger:
             f"{{ {info_block} ; }} > {self._quoted_dir}/gamma_info.txt 2>&1 ; "
             f"nohup nvidia-smi {selection}--query-gpu={_NVML_QUERY} --format=csv,nounits "
             f"-lms {interval} > {self._quoted_dir}/nvml.csv 2> {self._quoted_dir}/nvml.err "
-            f"< /dev/null & echo $! > {self._quoted_dir}/nvml.pid ; cat {self._quoted_dir}/nvml.pid"
+            f"< /dev/null & echo $! > {self._quoted_dir}/nvml.pid ; "
+            # Best effort: a failure here never affects the power logger above.
+            f"nohup nvidia-smi {selection}--query-compute-apps={_APPS_QUERY} --format=csv,nounits "
+            f"-l {_APPS_INTERVAL_S} > {self._quoted_dir}/compute_apps.csv 2> /dev/null "
+            f"< /dev/null & echo $! > {self._quoted_dir}/compute_apps.pid ; "
+            f"cat {self._quoted_dir}/nvml.pid"
         )
         client = connect(self.config)
         try:
@@ -164,8 +176,9 @@ class NvmlLogger:
             # Idempotent stop: kill the recorded PID if it is still alive.
             run_command(
                 client,
-                f"test -f {self._quoted_dir}/nvml.pid && "
-                f"kill $(cat {self._quoted_dir}/nvml.pid) 2>/dev/null ; true",
+                f"for f in nvml.pid compute_apps.pid; do "
+                f"test -f {self._quoted_dir}/$f && kill $(cat {self._quoted_dir}/$f) 2>/dev/null ; "
+                f"done ; true",
             )
             fetched = self._fetch_dir(client, Path(dest_dir))
             if fetched:
@@ -175,6 +188,9 @@ class NvmlLogger:
                 if self.config.required:
                     telemetry = validate_nvml(Path(dest_dir) / "nvml.csv", self.config.gpu_ids)
                     result.update(telemetry)
+                processes = summarize_compute_apps(Path(dest_dir) / "compute_apps.csv")
+                if processes is not None:
+                    result["gpu_processes"] = processes
             else:
                 result["error"] = f"no files found at {self.remote_dir} on {self.config.host}"
         except Exception as exc:
@@ -230,3 +246,43 @@ def validate_nvml(path: Path, expected: tuple[str, ...]) -> dict:
     return {"sample_counts": counts, "observed_span_s": (last - first).total_seconds(),
             "first_timestamp": first.isoformat(), "last_timestamp": last.isoformat(),
             "clock": "GPU host local clock; align separately with DAQ clock"}
+
+
+def summarize_compute_apps(path: Path) -> list[dict] | None:
+    """Distinct compute processes seen on the measured GPUs during the run.
+
+    One entry per (GPU, PID): process name, first and last time seen (GPU
+    host clock) and peak memory. None when the file is missing (older runs,
+    or the poller could not start). Deciding which processes belong to the
+    workload is left to analysis: the workload's own PIDs are in its logs, and
+    anything else on a measured GPU is contention.
+    """
+    try:
+        handle = path.open(newline="", encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    seen: dict[tuple[str, str], dict] = {}
+    with handle:
+        reader = csv.reader(handle, skipinitialspace=True)
+        header = None
+        for row in reader:
+            if not row:
+                continue
+            cells = [c.strip() for c in row]
+            if cells[0] == "timestamp":
+                header = cells
+                continue
+            if header is None or len(cells) < 5:
+                continue
+            stamp, uuid, pid, name, memory = cells[:5]
+            if not pid.isdigit():
+                continue
+            entry = seen.setdefault((uuid, pid), {"gpu_uuid": uuid, "pid": int(pid), "process_name": name,
+                                                  "first_seen": stamp, "last_seen": stamp,
+                                                  "max_memory_mib": 0.0})
+            entry["last_seen"] = stamp
+            try:
+                entry["max_memory_mib"] = max(entry["max_memory_mib"], float(memory))
+            except ValueError:
+                pass
+    return sorted(seen.values(), key=lambda e: (e["gpu_uuid"], e["first_seen"], e["pid"]))

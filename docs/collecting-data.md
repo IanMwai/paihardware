@@ -22,6 +22,16 @@ DAQ-only recording is possible with `remote.enabled: false` in a local configura
 
 ## Start, stop, and check
 
+The DAQ records one run at a time, and the GPUs on Gamma accept anyone's jobs. Check first:
+
+```powershell
+pai status
+```
+
+`pai hardware` records the active run in `C:\ProgramData\pai` and refuses to start while another user's run holds the DAQ, naming the run, who started it and when. During a campaign reservation (`pai reserve`, used by `pai-campaign`) it refuses unless you add `--during-campaign` for a test agreed with the campaign's owner. A record left by a crashed run is ignored once its process is gone. An admin creates the folder once with `deploy\windows\register-push-task.ps1 -SetupStateFolder`, so every account can write there.
+
+The NVIDIA logger on Gamma also records every compute process on the logged GPUs every 2 s (`nvml/compute_apps.csv`, summarised as `nvml.gpu_processes` in the manifest), so a job that shared a measured GPU is visible afterwards.
+
 Remove `--test` for data you intend to retain and archive. Use `--duration-sec` for a fixed measurement window, or press Ctrl+C once for a manual stop. Allow finalization to finish before closing PowerShell. Finalization drains queued samples, closes chunks, fetches telemetry, and writes the final manifest.
 
 ```powershell
@@ -30,11 +40,11 @@ pai runs list
 pai archive status latest
 ```
 
-A completed acquisition can still have an archive transfer pending. Confirm both separately. An errored run may contain useful partial data, but it is not a successful recording of the intended duration. Preserve its manifest, diagnostics, and chunks before investigating.
+A completed acquisition can still have an archive transfer pending. Confirm both separately. An errored run may contain useful partial data, but it is not a successful recording of the intended duration. `pai archive push-ready` keeps runs with a useful amount of data as `partial` (see [Archiving](archiving.md#keep-or-remove-local-data)).
 
 ## Optional plots
 
-`--display` opens the live dashboard on the lab PC. Close the dashboard session with Ctrl+C in its terminal and wait for shutdown. For long runs, recording without the dashboard keeps the workflow simpler. Later, use `pai dashboard RUN_ID --replay` to inspect saved data. Replay can take time and memory for large recordings; use the chunks directly for full-resolution analysis.
+`--display` opens the live dashboard on the lab PC. Close the dashboard session with Ctrl+C in its terminal and wait for shutdown. The **Σ Total** button adds a total-power trace (sum of the visible GPUs, auxiliary cables only: the PCIe slot share is not measured). For long runs, recording without the dashboard keeps the workflow simpler. Later, use `pai dashboard RUN_ID --replay` to inspect saved data. Replay can take time and memory for large recordings; use the chunks directly for full-resolution analysis.
 
 The live preview is decimated and refreshed at a bounded rate. Recording and summary statistics retain the full processed sample stream.
 

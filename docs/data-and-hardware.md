@@ -19,9 +19,9 @@ The default causal power average uses ten samples, or 1 ms at 10 kHz. Saved powe
 
 ## What a run contains
 
-- `manifest.json`: configuration, acquisition status, sample statistics, and checksummed file inventory.
+- `manifest.json`: configuration, acquisition status, sample statistics, checksummed file inventory, the code version (`software.pipeline_commit`), the GPU processes seen (`nvml.gpu_processes`), and for errored runs kept as partial, a `partial` block with `valid_until`.
 - `nidaq_*.csv.gz` (or `.csv` when compression is disabled or falls back): elapsed `time_s`, per-GPU voltage/current/power, and total power across the selected channels. Units are volts, amperes, and watts.
-- `nvml/`: retrieved NVIDIA telemetry and server information when enabled.
+- `nvml/`: retrieved NVIDIA telemetry and server information when enabled, including `compute_apps.csv` (processes on the logged GPUs).
 - `diagnostics/writer.jsonl`: queue depth, acquired/written sample counts, driver backlog, and writer timings.
 - `latest.npz` and `latest_status.json`: dashboard previews; these are not the complete recording.
 
@@ -38,5 +38,9 @@ A verified gzip can remain alongside a redundant CSV if Windows temporarily prev
 NVIDIA logging requests samples every 100 ms by default. The device's power sensor update interval and averaging may differ from that polling interval. It is not a 10 kHz reference.
 
 DAQ time is derived from sample order; NVIDIA timestamps come from Gamma. Synchronize and document the two machines' clocks and workload markers before comparing individual events. Telemetry coverage checks cannot establish timestamp alignment. Keep all source files for later analysis rather than relying on a dashboard screenshot.
+
+## Dataset index
+
+`pai dataset index FOLDER --out DIR` reads every `FOLDER/*/manifest.json` (for example the archive, from a FASRC node) and writes `index.csv` (completed runs), `partial.csv` (errored runs kept as partial) and `excluded.csv` (test runs, errored runs and those named in `configs/dataset-exclusions.yaml`, with the reason). See the [Gamma 2 dataset guide](https://github.com/IanMwai/paihardware-gamma2/blob/main/docs/dataset.md) for the columns.
 
 [Back to the workflow](../README.md)

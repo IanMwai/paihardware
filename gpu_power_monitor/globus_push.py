@@ -9,8 +9,10 @@ offline, the task waits and retries until the configured deadline. A run's
 ``push_failed`` recorded on a fatal task error. Cleanup only ever touches
 ``archived_verified`` runs, so no failure path here can lose data.
 
-One-time setup: ``pip install globus-cli``, ``globus login``, and both endpoint
-UUIDs in ``configs/default.yaml`` (``storage.globus``).
+One-time setup: ``pip install globus-cli``, ``globus login``, ``globus session
+update globus.rc.fas.harvard.edu``, and both endpoint UUIDs (``.env`` /
+``storage.globus``). The session update has to be repeated every few weeks;
+failures say so, with the exact command for this machine.
 """
 
 from __future__ import annotations
@@ -49,8 +51,8 @@ _STUCK_HINTS = {
     "PERMISSION_DENIED": (
         "the archive destination refused the write - check permissions on the archive path"
     ),
-    "NO_CREDENTIALS": "an endpoint needs (re)authentication - run: globus login",
-    "EXPIRED": "credentials expired - run: globus login",
+    "NO_CREDENTIALS": "an endpoint needs re-authentication - renew the session: SESSION_UPDATE",
+    "EXPIRED": "the Globus session expired - renew it: SESSION_UPDATE",
     "PAUSED": "the transfer was paused by an endpoint admin - it resumes when unpaused",
     "QUOTA": "the destination is out of quota - free up space on the archive side",
 }
@@ -61,14 +63,91 @@ def stuck_hint(status: str | None, nice_status: str | None) -> str | None:
     code = str(nice_status or "").upper()
     for key, hint in _STUCK_HINTS.items():
         if key in code:
-            return hint
+            return hint.replace("SESSION_UPDATE", session_update_command())
     if str(status or "").upper() == "INACTIVE":
-        return "the transfer needs re-authentication - run: globus login"
+        return f"the transfer needs re-authentication - renew the session: {session_update_command()}"
+    return None
+
+
+# FAS RC's collection requires a recent authentication in this identity domain.
+# The login tokens last indefinitely; this session is what expires every few
+# weeks, and renewing it always needs a person to click a link.
+DEFAULT_SESSION_DOMAIN = "globus.rc.fas.harvard.edu"
+
+
+def _cli(command: str) -> str:
+    """A globus command as the person should type it on this machine.
+
+    On gamma2 the archive login belongs to the ``pai`` service user, so
+    PAI_GLOBUS_CLI_PREFIX="sudo -u pai -H" in .env turns ``globus ...`` into
+    the command that actually fixes the sweep. Commands that print a sign-in
+    link get ``--no-local-server`` (no browser on a server).
+    """
+    import os
+
+    prefix = os.environ.get("PAI_GLOBUS_CLI_PREFIX", "").strip()
+    if command.startswith("globus ") and any(word in command for word in (" login", " session ")):
+        if "--no-local-server" not in command:
+            command += " --no-local-server"
+    return f"{prefix} {command}".strip()
+
+
+def session_update_command(domain: str | None = None) -> str:
+    import os
+
+    domain = domain or os.environ.get("PAI_GLOBUS_SESSION_DOMAIN", "").strip() or DEFAULT_SESSION_DOMAIN
+    return _cli(f"globus session update {domain}")
+
+
+def explain_cli_error(stderr: str) -> tuple[str, str] | None:
+    """(kind, message) for an authentication-type globus CLI failure, else None.
+
+    The CLI usually prints the exact remedy ("Please run: globus session
+    update ..." / "globus session consent ..."); prefer that line, prefixed
+    for this machine, over generic advice. "globus login" is suggested only
+    when the CLI has no credentials at all.
+    """
+    import re
+
+    text = stderr or ""
+    low = text.lower()
+    suggested = [line.strip() for line in text.splitlines()
+                 if re.match(r"^\s*(\$\s*)?globus\s+(session|login)", line)]
+    suggested = [re.sub(r"^\$\s*", "", line) for line in suggested]
+    for line in suggested:
+        if " session update" in line:
+            return ("session", "The Globus session for the archive has expired (FAS RC asks for a "
+                               f"fresh sign-in every few weeks). Renew it: {_cli(line)}")
+    for line in suggested:
+        if " session consent" in line:
+            return ("consent", f"Globus needs consent to access the archive collection. Grant it: {_cli(line)}")
+    if ("session" in low and ("authenticat" in low or "required" in low or "policy" in low)) \
+            or "authentication_policies" in low or "authenticationrequired" in low:
+        return ("session", "The Globus session for the archive has expired (FAS RC asks for a "
+                           f"fresh sign-in every few weeks). Renew it: {session_update_command()}")
+    if "consent" in low:
+        return ("consent", "Globus needs consent to access the archive collection - run "
+                           f"{_cli('globus session consent')} with the scope the CLI printed: {text.strip()[:300]}")
+    if any(phrase in low for phrase in ("globus login", "not logged in", "no login", "missingloginerror",
+                                        "no authentication")):
+        return ("login", f"Not logged in to Globus. Log in: {_cli('globus login')}, then "
+                         f"{session_update_command()}")
+    if any(word in low for word in ("credential", "unauthorized", "expired", "token")):
+        return ("session", "Globus credentials were refused; renewing the session usually fixes it: "
+                           f"{session_update_command()} (if that fails: {_cli('globus login')})")
     return None
 
 
 class GlobusUnavailable(RuntimeError):
-    """Globus pushes cannot run right now; the message says what to fix."""
+    """Globus pushes cannot run right now; the message says what to fix.
+
+    ``kind`` lets callers tell authentication problems (session, consent,
+    login) from network or configuration ones.
+    """
+
+    def __init__(self, message: str, kind: str = "other"):
+        super().__init__(message)
+        self.kind = kind
 
 
 def globus_unready_reason(cfg: GlobusConfig) -> str | None:
@@ -107,14 +186,13 @@ def _run_globus(args: list[str]) -> dict:
     if proc.returncode != 0:
         stderr = (proc.stderr or proc.stdout or "").strip()
         low = stderr.lower()
-        if any(word in low for word in ("login", "credential", "unauthorized", "expired")):
-            raise GlobusUnavailable(
-                "Not logged in to Globus (or the session expired) - run: globus login"
-            )
+        auth = explain_cli_error(stderr)
+        if auth:
+            raise GlobusUnavailable(auth[1], kind=auth[0])
         if any(word in low for word in ("could not connect", "connection", "network", "timed out")):
             raise GlobusUnavailable(
                 "Cannot reach the Globus service - check this machine's network "
-                f"connection. CLI said: {stderr[:200]}"
+                f"connection. CLI said: {stderr[:200]}", kind="network"
             )
         if "endpoint" in low and ("not found" in low or "no such" in low):
             raise GlobusUnavailable(
@@ -144,7 +222,7 @@ def push_run(run_dir: Path, cfg: GlobusConfig, archive_root: Path) -> str:
             f"'{run_dir.name}' is a test run (local only) - promote it first: "
             f'pai runs promote "{run_dir.name}"'
         )
-    if data.get("status") != "completed":
+    if data.get("status") != "completed" and run_kind(data) != "partial":
         raise RuntimeError(
             f"Run is not completed (status: {data.get('status')!r}) - only closed runs are archived"
         )

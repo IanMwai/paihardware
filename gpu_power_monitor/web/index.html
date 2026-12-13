@@ -4,7 +4,9 @@
 
   Single-page dashboard served by gpu_power_monitor/web/server.py. It polls
   /api/latest (the rolling live window written by live_buffer.py) and /api/config
-  (static run info), and renders three instrument-style panels on a <canvas>.
+  (static run info), and renders instrument-style panels on a <canvas>: voltage,
+  current and power per GPU, plus the total power of the visible GPUs (the
+  Total panel can be hidden; the choice is remembered).
   No charting library — plain canvas keeps it fast and dependency-free.
 
   Multi-GPU: the payload carries per-GPU series named like the CSV columns
@@ -30,14 +32,14 @@
     --bg:#0e0f12; --panel:#15171c; --chrome:#181a20; --grid:#23262e; --gridmaj:#353a45; --tick:#5e6675;
     --ink:#e9e6df; --muted:#949aa6; --overlay:rgba(20,22,28,.94); --line:#252932;
     --volt:#e8b54a; --curr:#56b487; --pow:#e0584f; --warn:#ff5a4d;
-    --g1:#5aa9e6; --g2:#63c96f; --g3:#e8b54a; --g4:#e0584f;
+    --g1:#5aa9e6; --g2:#63c96f; --g3:#e8b54a; --g4:#e0584f; --tot:#c9a0f0;
     --ok:#6fb073; --idle:#7c8493; --replay:#7e9cd8; --archived:#4bb39a; --err:#ff5a4d; --stale:#e8b54a;
   }
   body[data-theme="light"] {
     --bg:#f2f1ee; --panel:#fbfaf7; --chrome:#ecebe6; --grid:#dedcd5; --gridmaj:#c2bfb6; --tick:#9a978e;
     --ink:#23262b; --muted:#6b6f78; --overlay:rgba(255,255,255,.95); --line:#dedcd5;
     --volt:#b8860b; --curr:#2f8f63; --pow:#c0392b; --warn:#c0392b;
-    --g1:#2a6fb0; --g2:#2f8f63; --g3:#b8860b; --g4:#c0392b;
+    --g1:#2a6fb0; --g2:#2f8f63; --g3:#b8860b; --g4:#c0392b; --tot:#7b4fb0;
     --ok:#4e8a3c; --idle:#7c8493; --replay:#3f6bb0; --archived:#2f8a78; --err:#c0392b; --stale:#b8860b;
   }
   * { box-sizing: border-box; }
@@ -93,6 +95,8 @@
   .panel.v .name, .panel.v .big { color: var(--volt); }
   .panel.i .name, .panel.i .big { color: var(--curr); }
   .panel.p .name, .panel.p .big { color: var(--pow); }
+  .panel.t .name, .panel.t .big { color: var(--tot); }
+  .statBox .name .sub { font-weight: 400; font-size: 11px; color: var(--muted); margin-left: 6px; }
   footer { display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
            padding: 10px 16px; background: var(--chrome); border-top: 1px solid var(--line); }
   button { background: transparent; color: var(--ink); border: 1px solid var(--line);
@@ -137,6 +141,11 @@
       <div class="statBox"><div class="name">Power</div><div class="statGrid" id="sp"></div></div>
       <div class="big" id="bp">—</div>
     </div>
+    <div class="panel t" id="panelTotal">
+      <canvas id="ct"></canvas>
+      <div class="statBox"><div class="name">Total Power<span class="sub">visible GPUs · aux cables, excl. PCIe slot</span></div><div class="statGrid" id="st"></div></div>
+      <div class="big" id="bt">—</div>
+    </div>
   </div>
 
   <footer>
@@ -147,6 +156,7 @@
       <button id="btnResetView">Reset View</button>
       <button id="btnFull">Fullscreen</button>
       <button id="btnTheme">☀ Light</button>
+      <button id="btnTotal" class="active" title="Show or hide the Total Power panel">Σ Total</button>
     </div>
     <div class="group" id="repCtl" style="display:none">
       <span class="lbl">Speed</span>
@@ -179,7 +189,30 @@
     v: { canvas: cv, stats: sv, big: bv, suffix: "_voltage_v", fixed: [11.5, 13.0],   unit: "V", dp: 2, hi: 13.0, lo: 11.5, autoscale: false },
     i: { canvas: ci, stats: si, big: bi, suffix: "_current_a", fixed: [-1.0, 15.0],   unit: "A", dp: 2, hi: 15.0, lo: null, autoscale: true },
     p: { canvas: cp, stats: sp, big: bp, suffix: "_power_w",   fixed: [-10.0, 180.0], unit: "W", dp: 1, hi: 180.0, lo: null, autoscale: true },
+    // Sum of the *visible* GPUs' power, sample by sample (so hiding a GPU
+    // removes it here too). Four cards reach ~1,100 W against ~280 W each,
+    // which is why this has its own panel instead of a line on Power.
+    t: { canvas: ct, stats: st, big: bt, suffix: null, total: true, fixed: [0, 400], unit: "W", dp: 1, hi: null, lo: null, autoscale: true },
   };
+  let showTotal = (localStorage.getItem("paiShowTotal") ?? "1") === "1";
+  const visibleKeys = () => Object.keys(SERIES).filter(k => k !== "t" || showTotal);
+  const bottomKey = () => showTotal ? "t" : "p";
+  function applyTotalVisibility() {
+    panelTotal.style.display = showTotal ? "" : "none";
+    btnTotal.classList.toggle("active", showTotal);
+    markDirty();
+  }
+  // Total of visible GPUs per sample index (NaN where no visible GPU has data).
+  function visibleTotalTrace() {
+    const arrs = buf.gpus.filter(g => !isHidden(g)).map(g => buf.series[g + "_power_w"] || []);
+    const n = buf.t.length, out = new Array(n);
+    for (let k = 0; k < n; k++) {
+      let sum = 0, any = false;
+      for (const a of arrs) { const v = a[k]; if (Number.isFinite(v)) { sum += v; any = true; } }
+      out[k] = any ? sum : NaN;
+    }
+    return out;
+  }
   // buf.gpus: lowercase keys discovered from *_voltage_v series ("gpu1", ...);
   // buf.series: every per-GPU array plus total_power_w, keyed like the CSVs.
   const buf = { t: [], gpus: [], series: {} };
@@ -191,7 +224,7 @@
   // replay playback: a virtual clock sweeps playPos through the loaded history
   // so a recorded run renders exactly like a live one.
   let playing = false, playSpeed = 1, playPos = 0, playAtEnd = false, lastTick = null;
-  const yOverride = { v: null, i: null, p: null };
+  const yOverride = { v: null, i: null, p: null, t: null };
   const geom = {}; let sel = null; let C = {}; let GPU_COLORS = [];
   // Hover cursor: pixel position on the hovered canvas. Converted to a time
   // each frame, so on a live trace the data scrolls past a fixed cursor while
@@ -209,7 +242,8 @@
   function refreshColors() {
     const cs = getComputedStyle(document.body);
     C = { v: cs.getPropertyValue("--volt").trim(), i: cs.getPropertyValue("--curr").trim(),
-          p: cs.getPropertyValue("--pow").trim(), grid: cs.getPropertyValue("--grid").trim(),
+          p: cs.getPropertyValue("--pow").trim(), t: cs.getPropertyValue("--tot").trim(),
+          grid: cs.getPropertyValue("--grid").trim(),
           gridmaj: cs.getPropertyValue("--gridmaj").trim(), tick: cs.getPropertyValue("--tick").trim(),
           overlay: cs.getPropertyValue("--overlay").trim(), ink: cs.getPropertyValue("--ink").trim() };
     GPU_COLORS = [1,2,3,4].map(k => cs.getPropertyValue(`--g${k}`).trim());
@@ -274,10 +308,16 @@
     return mag * 10;
   }
 
+  // Min/max by loop: spreading an array into Math.min passes every sample as
+  // an argument and throws once a replay holds ~100k samples, which blanked
+  // whole panels.
+  function arrMin(a) { let m = Infinity; for (let k = 0; k < a.length; k++) if (a[k] < m) m = a[k]; return m; }
+  function arrMax(a) { let m = -Infinity; for (let k = 0; k < a.length; k++) if (a[k] > m) m = a[k]; return m; }
+
   // Auto y-range: center the visible traces with padding and a sane minimum span.
   function autoRange(fin, fallback) {
     if (!fin.length) return fallback;
-    let mn = Math.min(...fin), mx = Math.max(...fin);
+    let mn = arrMin(fin), mx = arrMax(fin);
     let span = mx - mn;
     if (span < 1e-6) span = Math.max(Math.abs(mx) * 0.1, 1.0);  // flat signal
     const pad = span * 0.15;
@@ -294,10 +334,14 @@
     const T = buf.t;
     let lo = 0; while (lo < T.length && T[lo] < left) lo++;
     let hi = T.length; while (hi > lo && T[hi-1] > right) hi--;
-    const traces = buf.gpus.map(g => buf.series[g + s.suffix] || []);
+    const isTotal = !!s.total;
+    const traces = isTotal ? [visibleTotalTrace()] : buf.gpus.map(g => buf.series[g + s.suffix] || []);
+    const hiddenAt = gi => !isTotal && isHidden(buf.gpus[gi]);
+    const colorAt = gi => isTotal ? C.t : gpuColor(gi);
+    const nameAt = gi => isTotal ? "TOTAL" : gpuName(buf.gpus[gi]);
     const finAll = [];
     for (let gi = 0; gi < traces.length; gi++) {
-      if (isHidden(buf.gpus[gi])) continue;
+      if (hiddenAt(gi)) continue;
       const arr = traces[gi];
       for (let k = lo; k < hi; k++) if (Number.isFinite(arr[k])) finAll.push(arr[k]);
     }
@@ -306,7 +350,7 @@
     else if (s.autoscale) { [ymin, ymax] = autoRange(finAll, s.fixed); }
     else { [ymin, ymax] = s.fixed; }
 
-    const padL = 56, padR = 12, padT = 8, padB = (key==="p") ? 24 : 12;
+    const padL = 56, padR = 12, padT = 8, padB = (key===bottomKey()) ? 24 : 12;
     const x0 = padL, x1 = W-padR, y0 = padT, y1 = H-padB;
     geom[key] = { x0, x1, y0, y1, left, right, ymin, ymax };
     const xOf = t => x0 + (x1-x0)*(t-left)/Math.max(1e-9,right-left);
@@ -335,16 +379,16 @@
       const tv = k*minorX, xx = xOf(tv), isMaj = ((k%5)+5)%5 === 0;
       ctx.strokeStyle = isMaj ? C.gridmaj : C.grid;
       ctx.beginPath(); ctx.moveTo(xx,y0); ctx.lineTo(xx,y1); ctx.stroke();
-      if (key==="p" && isMaj && xx > x0+10 && xx < x1-10)
+      if (key===bottomKey() && isMaj && xx > x0+10 && xx < x1-10)
         ctx.fillText((tv*xScale).toFixed(decX)+" "+xUnit, xx, y1+5);
     }
 
     for (let gi = 0; gi < traces.length; gi++) {
       const arr = traces[gi];
-      if (hi - lo < 2 || !arr.length || isHidden(buf.gpus[gi])) continue;
+      if (hi - lo < 2 || !arr.length || hiddenAt(gi)) continue;
       ctx.beginPath();
       for (let k=lo;k<hi;k++){ const xx=xOf(T[k]), yy=yOf(arr[k]); k===lo?ctx.moveTo(xx,yy):ctx.lineTo(xx,yy); }
-      ctx.strokeStyle = gpuColor(gi); ctx.lineWidth = 1.4; ctx.stroke();
+      ctx.strokeStyle = colorAt(gi); ctx.lineWidth = isTotal ? 1.8 : 1.4; ctx.stroke();
     }
     if (state === "IDLE") { ctx.fillStyle = "rgba(128,128,128,.22)"; ctx.fillRect(0,0,W,H); }
 
@@ -369,14 +413,14 @@
           ctx.restore();
           const idx = nearestIdx(T, tCur, lo, hi);
           for (let gi = 0; gi < traces.length; gi++) {
-            if (isHidden(buf.gpus[gi])) continue;
+            if (hiddenAt(gi)) continue;
             const val = traces[gi][idx];
             if (!Number.isFinite(val)) continue;
             const dx = xOf(T[idx]), dy = Math.max(y0, Math.min(y1, yOf(val)));
-            ctx.fillStyle = gpuColor(gi);
+            ctx.fillStyle = colorAt(gi);
             ctx.beginPath(); ctx.arc(dx, dy, 3, 0, Math.PI*2); ctx.fill();
             if (hover.key === key)
-              cursorChip(ctx, `${gpuName(buf.gpus[gi])} ${fmt(val,s.dp)} ${s.unit}`, dx, dy, x0, x1, y0, y1);
+              cursorChip(ctx, `${nameAt(gi)} ${fmt(val,s.dp)} ${s.unit}`, dx, dy, x0, x1, y0, y1);
           }
           if (hover.key === key) {
             // ms once the view is deeply zoomed, matching the axis labels.
@@ -387,17 +431,30 @@
       }
     }
 
-    updateStats(key, s, traces, lo, hi);
+    updateStats(key, s, traces, lo, hi, isTotal);
   }
-  function drawAll() { for (const k in SERIES) drawPanel(k); }
+  function drawAll() { for (const k of visibleKeys()) drawPanel(k); }
 
   // Per-GPU stat rows (avg over the visible window + latest), plus a Total row
   // on the Current and Power panels. The big number: V = latest across-GPU
   // mean, I = latest total current, P = latest total power.
-  function updateStats(key, s, traces, lo, hi) {
+  function updateStats(key, s, traces, lo, hi, isTotal = false) {
     const rows = [];
     const latest = [];
     let shown = 0;
+    if (isTotal) {
+      const vis = traces[0].slice(lo, hi).filter(Number.isFinite);
+      const cur = vis.length ? vis[vis.length-1] : NaN;
+      const mean = vis.length ? vis.reduce((a,b)=>a+b,0)/vis.length : NaN;
+      const peak = vis.length ? arrMax(vis) : NaN;
+      const nGpu = buf.gpus.filter(g => !isHidden(g)).length;
+      rows.push(`<span class="k" style="color:var(--muted)">Avg</span><span class="val">${fmt(mean,s.dp)}</span><span class="u">${s.unit}</span>`);
+      rows.push(`<span class="k" style="color:var(--muted)">Peak</span><span class="val">${fmt(peak,s.dp)}</span><span class="u">${s.unit}</span>`);
+      rows.push(`<span class="k" style="color:var(--muted)">GPUs</span><span class="val">${nGpu}</span><span class="u"></span>`);
+      setHTML(s.stats, rows.join(""));
+      setText(s.big, Number.isFinite(cur) ? `${fmt(cur,s.dp)} ${s.unit}` : "—");
+      return;
+    }
     for (let gi = 0; gi < traces.length; gi++) {
       if (isHidden(buf.gpus[gi])) continue;
       shown++;
@@ -416,8 +473,10 @@
         warn = finLatest.some(v => (s.hi!=null&&v>s.hi)||(s.lo!=null&&v<s.lo));
       } else {
         // Total of the *visible* GPUs, so hiding traces reads consistently.
+        // The limits are per GPU, so warn when any one GPU crosses them (the
+        // sum of four busy cards is always above a single card's limit).
         big = finLatest.reduce((a,b)=>a+b,0);
-        warn = (s.hi!=null&&big>s.hi)||(s.lo!=null&&big<s.lo);
+        warn = finLatest.some(v => (s.hi!=null&&v>s.hi)||(s.lo!=null&&v<s.lo));
         if (shown > 1)
           rows.push(`<span class="k" style="color:var(--muted)">Total</span>` +
                     `<span class="val">${fmt(big,s.dp)}</span><span class="u">${s.unit}</span>`);
@@ -476,7 +535,7 @@
     let hi=buf.t.length; while (hi>lo && buf.t[hi-1]>right) hi--;
     const winP = totP.slice(lo,hi).filter(Number.isFinite);
     setText(winAvg, winP.length ? `${fmt(winP.reduce((a,b)=>a+b,0)/winP.length,1)} W` : "—");
-    setText(winPeak, winP.length ? `${fmt(Math.max(...winP),1)} W` : "—");
+    setText(winPeak, winP.length ? `${fmt(arrMax(winP),1)} W` : "—");
     setText(runAvg, runAvgVal!=null ? `${fmt(runAvgVal,1)} W` : "—");
     setText(runPeak, runPeakVal!=null ? `${fmt(runPeakVal,1)} W` : "—");
     setText(energy, energyJ!=null ? `${fmt(energyJ/3600,2)} Wh` : "—");
@@ -539,7 +598,7 @@
   function setPaused(p) {
     dispPaused = p;
     if (!p) {
-      frozen = false; yOverride.v = yOverride.i = yOverride.p = null;
+      frozen = false; yOverride.v = yOverride.i = yOverride.p = yOverride.t = null;
       if (buf.t.length) dispRight = buf.t[buf.t.length-1];
     }
     updatePlayBtn();
@@ -548,7 +607,7 @@
   function setPlaying(p) {
     playing = p;
     if (playing) {
-      frozen = false; yOverride.v = yOverride.i = yOverride.p = null;
+      frozen = false; yOverride.v = yOverride.i = yOverride.p = yOverride.t = null;
       if (playAtEnd || playPos >= histEnd()) playPos = histStart();
       playAtEnd = false; lastTick = null;
     }
@@ -563,7 +622,7 @@
 
   function fullRunView() {
     playing = false; playAtEnd = false;
-    yOverride.v = yOverride.i = yOverride.p = null;
+    yOverride.v = yOverride.i = yOverride.p = yOverride.t = null;
     frozen = true; viewLeft = histStart(); viewRight = histEnd();
     setSpeed(playSpeed, spdFull); updatePlayBtn();
   }
@@ -573,7 +632,7 @@
   // Reset View: back to the default state. Live → default window + autoscale +
   // resume live. Replay → restart playback from the beginning at 1x.
   function resetView() {
-    yOverride.v = yOverride.i = yOverride.p = null;
+    yOverride.v = yOverride.i = yOverride.p = yOverride.t = null;
     zoomMode = false; btnZoom.classList.remove("active"); document.body.style.cursor = "";
     windowSec = defaultWindowSec;
     if (replayMode) {
@@ -592,6 +651,12 @@
   btnZoomOut.onclick = () => { windowSec=Math.min(60,windowSec*2); markDirty(); };
   btnFull.onclick = () => { document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen(); };
   btnTheme.onclick = () => { theme = theme==="dark"?"light":"dark"; applyTheme(); };
+  btnTotal.onclick = () => {
+    showTotal = !showTotal;
+    try { localStorage.setItem("paiShowTotal", showTotal ? "1" : "0"); } catch (e) {}
+    applyTotalVisibility();
+  };
+  applyTotalVisibility();
   btnReplay.onclick = () => { loadReplay(); };
   spd1.onclick = () => setSpeed(1, spd1);
   spd10.onclick = () => setSpeed(10, spd10);

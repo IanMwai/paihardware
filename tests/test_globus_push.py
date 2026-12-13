@@ -132,7 +132,7 @@ def test_check_task_inactive_hints_reauth(tmp_path, globus_cli):
     push_run(run, GLOBUS_CFG, ARCHIVE_ROOT)
     assert check_task(run) == "transfer_pending"
     data = load_manifest(run)
-    assert "globus login" in data["archive"]["last_hint"]
+    assert "globus session update globus.rc.fas.harvard.edu" in data["archive"]["last_hint"]
 
 
 def test_config_parses_globus_section():

@@ -4,7 +4,7 @@ Preserve the run directory before changing anything. Start with `manifest.json`,
 
 ## The NI device is reserved
 
-NI error −50103 usually means another task owns the resource. Close NI MAX test panels and check for another acquisition process on Windows. Identify the process and run before stopping it. Do not kill every Python process on a shared machine. A stale dashboard status alone does not prove a process is still recording.
+NI error −50103 usually means another task owns the resource. Run `pai status`: it names any run another user started with `pai`. Otherwise close NI MAX test panels and check for another acquisition process on Windows. Identify the process and run before stopping it. Do not kill every Python process on a shared machine. A stale dashboard status alone does not prove a process is still recording.
 
 ## Recording stops under writer pressure
 
@@ -24,7 +24,7 @@ Confirm SSH access from the Windows account running `pai`, install the remote ex
 
 ## A run finished but is not archived
 
-Check `pai archive status RUN_ID`. Completion describes acquisition; transfer pending describes the archive task. Confirm Globus authentication, collection access, destination path, and Connect Personal's allowed folders. Retry with `pai archive push RUN_ID` after resolving access. See [Archiving](archiving.md).
+Check `pai archive status RUN_ID`. Completion describes acquisition; transfer pending describes the archive task. If `pai runs list` starts with "Globus pushes failing since …", run the fix printed under it; it is usually `globus session update globus.rc.fas.harvard.edu`. Otherwise confirm Globus authentication, collection access, destination path, and Connect Personal's allowed folders. Retry with `pai archive push RUN_ID` after resolving access. See [Archiving](archiving.md).
 
 ## The plot stops updating
 
