@@ -495,13 +495,25 @@ def _runs_clean(*, yes: bool, older_than: float | None, tests: bool, errored: bo
 
 
 
-def run_status(*, banner: bool = False) -> int:
+def run_status(*, banner: bool = False, as_json: bool = False) -> int:
     """`pai status` - who is measuring, campaign reservations, archive health.
 
     ``--banner`` (the login script) prints nothing at all when the DAQ is free
-    and archiving is healthy, so ordinary logins stay quiet.
+    and archiving is healthy, so ordinary logins stay quiet. ``--json`` is for
+    programs (pai-campaign waits on it before resuming).
     """
     from gpu_power_monitor.activity import status_lines
+
+    if as_json:
+        import json
+
+        from gpu_power_monitor.activity import status_record
+
+        record = status_record(_state_dir())
+        if record.get("reservation"):
+            record["reservation"] = {k: v for k, v in record["reservation"].items() if k != "token"}
+        print(json.dumps(record, indent=2, sort_keys=True))
+        return 0
 
     lines = status_lines(_state_dir(), include_idle=not banner)
     if banner and lines:
@@ -517,14 +529,26 @@ def run_status(*, banner: bool = False) -> int:
 
 
 def run_reserve(action: str, *, name: str | None, token: str | None, until: str | None,
-                hours: float | None, gpus: str | None, pid: int | None, operator: str | None) -> int:
-    """`pai reserve set|clear` - campaign-level reservation (used by pai-campaign)."""
+                hours: float | None, gpus: str | None, pid: int | None, operator: str | None,
+                by: str | None = None, reason: str | None = None) -> int:
+    """`pai reserve set|clear|pause|resume` - campaign-level reservation (used by pai-campaign)."""
     import datetime as dt
     import getpass
 
     from gpu_power_monitor.activity import RunBlocked, clear_reservation, set_reservation
 
     folder = _state_dir()
+    if action in ("pause", "resume"):
+        from gpu_power_monitor.activity import pause_reservation, resume_reservation
+
+        if not token:
+            print(f"[ERROR] pai reserve {action} needs --token.")
+            return 2
+        ok = pause_reservation(folder, token=token, by=by or "", reason=reason or "") if action == "pause" \
+            else resume_reservation(folder, token=token)
+        print(f"[INFO] Reservation {'paused' if action == 'pause' else 'resumed'}." if ok
+              else "[ERROR] No reservation with that token.")
+        return 0 if ok else 1
     if action == "clear":
         if clear_reservation(folder, token):
             print("[INFO] Reservation cleared.")
@@ -648,7 +672,7 @@ def run_hardware(
 
     import getpass
 
-    from gpu_power_monitor.activity import RunBlocked, RunLock
+    from gpu_power_monitor.activity import RunBlocked, RunLock, expected_end
 
     try:
         operator = getpass.getuser()
@@ -657,7 +681,7 @@ def run_hardware(
     try:
         with RunLock(_state_dir(), run_id=config.measurement_name, operator=operator,
                      gpus=gpus or ",".join(config.channels.labels), test=test,
-                     during_campaign=during_campaign):
+                     during_campaign=during_campaign, expected_end=expected_end(duration_sec)):
             return _hardware_body(config, simulate=False, display=display, test=test, port=port,
                                   duration_sec=duration_sec)
     except RunBlocked as exc:
@@ -1104,11 +1128,15 @@ def build_parser() -> argparse.ArgumentParser:
                         help="clean: minimum age in days (default 14 for test runs, 7 for errored runs).")
     p_runs.add_argument("--yes", action="store_true", help="clean: actually delete (default: list only).")
 
-    sub.add_parser("status", help="Who is measuring, campaign reservations, archive health.").add_argument(
-        "--banner", action="store_true", help="Print nothing when idle and healthy (for login scripts).")
+    p_status = sub.add_parser("status", help="Who is measuring, campaign reservations, archive health.")
+    p_status.add_argument("--banner", action="store_true",
+                          help="Print nothing when idle and healthy (for login scripts).")
+    p_status.add_argument("--json", dest="as_json", action="store_true", help="Machine-readable (for pai-campaign).")
 
     p_res = sub.add_parser("reserve", help="Reserve this machine for a campaign (used by pai-campaign).")
-    p_res.add_argument("action", choices=["set", "clear"])
+    p_res.add_argument("action", choices=["set", "clear", "pause", "resume"])
+    p_res.add_argument("--by", help="pause: who paused the campaign.")
+    p_res.add_argument("--reason", help="pause: why (shown by pai status).")
     p_res.add_argument("--name", help="Campaign name.")
     p_res.add_argument("--token", help="Secret shared with the campaign's runs (PAI_RESERVATION_TOKEN).")
     p_res.add_argument("--until", help="Expected end, ISO time.")
@@ -1181,10 +1209,10 @@ def main(argv: list[str] | None = None) -> int:
                         match=args.match, limit=args.limit, parts=args.parts, yes=args.yes,
                         older_than=args.older_than, tests=args.tests, errored=args.errored)
     if args.command == "status":
-        return run_status(banner=args.banner)
+        return run_status(banner=args.banner, as_json=args.as_json)
     if args.command == "reserve":
         return run_reserve(args.action, name=args.name, token=args.token, until=args.until, hours=args.hours,
-                           gpus=args.gpus, pid=args.pid, operator=args.operator)
+                           gpus=args.gpus, pid=args.pid, operator=args.operator, by=args.by, reason=args.reason)
     if args.command == "dataset":
         return run_dataset_index(Path(args.root), out=Path(args.out) if args.out else None,
                                  exclusions=Path(args.exclusions) if args.exclusions else None)

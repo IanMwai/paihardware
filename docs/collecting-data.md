@@ -28,7 +28,7 @@ The DAQ records one run at a time, and the GPUs on Gamma accept anyone's jobs. C
 pai status
 ```
 
-`pai hardware` records the active run in `C:\ProgramData\pai` and refuses to start while another user's run holds the DAQ, naming the run, who started it and when. During a campaign reservation (`pai reserve`, used by `pai-campaign`) it refuses unless you add `--during-campaign` for a test agreed with the campaign's owner. A record left by a crashed run is ignored once its process is gone. An admin creates the folder once with `deploy\windows\register-push-task.ps1 -SetupStateFolder`, so every account can write there.
+`pai hardware` records the active run in `C:\ProgramData\pai` and refuses to start while another user's run holds the DAQ, naming the run, who started it and when. During a campaign reservation (`pai reserve`, used by `pai-campaign`) it refuses unless you add `--during-campaign` for a test agreed with the campaign's owner. A record left by a crashed run is ignored once its process is gone. `pai status` also shows when a run started with `--duration-sec` should end, and a paused campaign (`pai-campaign pause`) blocks nobody. An admin creates the folder once with `deploy\windows\register-push-task.ps1 -SetupStateFolder`, so every account can write there.
 
 The NVIDIA logger on Gamma also records every compute process on the logged GPUs every 2 s (`nvml/compute_apps.csv`, summarised as `nvml.gpu_processes` in the manifest), so a job that shared a measured GPU is visible afterwards.
 

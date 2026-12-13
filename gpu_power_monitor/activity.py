@@ -13,6 +13,9 @@ person (or `pai hardware`) needs before starting a measurement:
   the whole campaign, cooldowns included, so nobody starts a run in the gap
   between two campaign runs. Runs started by the campaign carry the
   reservation token and pass; anyone else needs ``--during-campaign``.
+  A paused campaign (`pai-campaign pause`) keeps its reservation record but
+  marks it paused: it blocks nobody, and `pai status` says who paused it and
+  why, so a short run can use the DAQ until the campaign resumes.
 * ``archive_health.json`` - written by `pai archive push-ready`, so a failing
   Globus sweep shows up at login and in `pai runs list` instead of only in a
   journal.
@@ -140,22 +143,33 @@ def describe_run(record: dict) -> str:
     gpus = record.get("gpus") or "all GPUs"
     who = record.get("operator") or "unknown"
     text = f"{record.get('run_id', '?')} on {gpus}, started {_since(record.get('started_at'))} by {who}"
+    if record.get("expected_end"):
+        text += f", expected to end about {_since(record['expected_end'])}"
     if record.get("campaign"):
         text += f" (campaign {record['campaign']})"
     return text
+
+
+def expected_end(seconds: float | None) -> str | None:
+    """ISO UTC time ``seconds`` from now, or None when the length is unknown."""
+    if not seconds or seconds <= 0:
+        return None
+    return (dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=float(seconds))).isoformat(timespec="seconds")
 
 
 class RunLock:
     """Context manager held by `pai hardware` for the life of one run."""
 
     def __init__(self, folder: Path, *, run_id: str, operator: str = "", gpus: str = "",
-                 test: bool = False, during_campaign: bool = False):
+                 test: bool = False, during_campaign: bool = False, expected_end: str | None = None):
         self.folder = Path(folder)
         self.path = self.folder / ACTIVE_RUN
         self.record = {
             "run_id": run_id, "operator": operator, "gpus": gpus, "test": bool(test),
             "pid": os.getpid(), "host": socket.gethostname(), "started_at": utc_now_iso(),
         }
+        if expected_end:
+            self.record["expected_end"] = expected_end
         self.during_campaign = during_campaign
         self.owned = False
 
@@ -170,6 +184,8 @@ class RunLock:
                 "If you are sure that run is gone, check with `pai status`."
             )
         reservation = active_reservation(self.folder)
+        if reservation and reservation.get("paused") and os.environ.get(TOKEN_ENV) != reservation.get("token"):
+            reservation = None  # paused for someone else's short run: the DAQ is free
         if reservation:
             token = os.environ.get(TOKEN_ENV)
             if token and token == reservation.get("token"):
@@ -233,6 +249,25 @@ def set_reservation(folder: Path, *, name: str, token: str, until: str | None = 
     return record
 
 
+def pause_reservation(folder: Path, *, token: str, by: str = "", reason: str = "") -> bool:
+    """Mark the campaign's reservation paused (it then blocks nobody)."""
+    path = Path(folder) / RESERVATION
+    record = _read(path)
+    if not record or record.get("token") != token:
+        return False
+    record["paused"] = {"by": by, "reason": reason, "since": utc_now_iso()}
+    return _write(path, record)
+
+
+def resume_reservation(folder: Path, *, token: str) -> bool:
+    path = Path(folder) / RESERVATION
+    record = _read(path)
+    if not record or record.get("token") != token:
+        return False
+    record.pop("paused", None)
+    return _write(path, record)
+
+
 def clear_reservation(folder: Path, token: str | None = None) -> bool:
     path = Path(folder) / RESERVATION
     record = _read(path)
@@ -279,15 +314,28 @@ def archive_problem(folder: Path) -> str | None:
 
 # --------------------------------------------------------------------------- status text
 
+def status_record(folder: Path) -> dict:
+    """What `pai status --json` prints (read by pai-campaign)."""
+    return {"active_run": active_run(folder), "reservation": active_reservation(folder),
+            "archive_health": archive_health(folder)}
+
+
 def status_lines(folder: Path, *, include_idle: bool = True) -> list[str]:
     lines = []
     run = active_run(folder)
     if run:
         lines.append(f"Measurement in progress: {describe_run(run)}.")
     reservation = active_reservation(folder)
-    if reservation:
+    paused = bool(reservation and reservation.get("paused"))
+    if paused:
+        info = reservation["paused"]
+        why = f": {info['reason']}" if info.get("reason") else ""
+        lines.append(f"Campaign {reservation.get('name', '?')} is paused by {info.get('by') or 'someone'} "
+                     f"since {_since(info.get('since'))}{why}. The DAQ is free for short runs; the campaign "
+                     "waits for them to finish when it resumes.")
+    elif reservation:
         lines.append(f"Reserved for campaign {describe_reservation(reservation)}.")
-    if run or reservation:
+    if run or (reservation and not paused):
         lines.append("Please don't start pai hardware, or run jobs on the GPUs being measured, "
                      "without asking first.")
     problem = archive_problem(folder)

@@ -260,3 +260,47 @@ def test_broken_pipe_is_quiet(output_root, state):
         env=dict(os.environ, PAI_STATE_DIR=str(state)),
     )
     assert "BrokenPipeError" not in proc.stderr and "Traceback" not in proc.stderr
+
+
+# --------------------------------------------------------------------------- pause and expected end
+
+def test_paused_reservation_frees_the_daq_for_others_only(state, monkeypatch, capsys):
+    activity.set_reservation(state, name="camp", token="tok", operator="pai", pid=os.getpid())
+    with pytest.raises(activity.RunBlocked):
+        with activity.RunLock(state, run_id="short"):
+            pass
+    assert activity.pause_reservation(state, token="tok", by="ian", reason="20-minute check")
+    with activity.RunLock(state, run_id="short") as lock:  # someone else's short run now starts
+        assert "campaign" not in lock.record
+        lines = activity.status_lines(state)
+    text = "\n".join(lines)
+    assert "paused by ian" in text and "20-minute check" in text and "Measurement in progress: short" in text
+    assert not activity.pause_reservation(state, token="wrong")
+    assert activity.resume_reservation(state, token="tok")
+    with pytest.raises(activity.RunBlocked):
+        with activity.RunLock(state, run_id="short"):
+            pass
+
+
+def test_status_shows_expected_end(state):
+    end = activity.expected_end(3600)
+    with activity.RunLock(state, run_id="long_run", operator="ian", expected_end=end):
+        text = "\n".join(activity.status_lines(state))
+    assert "expected to end about" in text
+    assert activity.expected_end(None) is None
+
+
+def test_status_json_and_reserve_pause_cli(state, output_root, capsys):
+    assert cli.run_reserve("set", name="camp", token="abc", until=None, hours=1, gpus=None,
+                           pid=os.getpid(), operator="pai") == 0
+    assert cli.run_reserve("pause", name=None, token="abc", until=None, hours=None, gpus=None, pid=None,
+                           operator=None, by="ian", reason="quick test") == 0
+    capsys.readouterr()
+    assert cli.run_status(as_json=True) == 0
+    record = json.loads(capsys.readouterr().out)
+    assert record["active_run"] is None
+    assert record["reservation"]["paused"]["by"] == "ian" and "token" not in record["reservation"]
+    assert cli.run_reserve("resume", name=None, token="abc", until=None, hours=None, gpus=None, pid=None,
+                           operator=None) == 0
+    assert "paused" not in activity.active_reservation(state)
+    assert cli.main(["reserve", "pause", "--token", "nope", "--by", "x"]) == 1
