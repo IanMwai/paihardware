@@ -110,7 +110,12 @@ def row_for(run_dir: Path, data: dict, raw: bytes) -> dict:
 def build_index(root: Path, exclusions: dict[str, str] | None = None) -> dict[str, list[dict]]:
     exclusions = exclusions or {}
     tables: dict[str, list[dict]] = {"index": [], "partial": [], "excluded": []}
-    for run_dir in sorted(p for p in Path(root).iterdir() if p.is_dir() and not p.name.startswith(".")):
+    from .utils import TEST_RUNS_SUBDIR
+
+    # A local output/ folder keeps test runs in output/test/; that folder is
+    # not a run (and the archive never has one, since test runs stay local).
+    for run_dir in sorted(p for p in Path(root).iterdir()
+                          if p.is_dir() and not p.name.startswith(".") and p.name != TEST_RUNS_SUBDIR):
         path = run_dir / "manifest.json"
         try:
             raw = path.read_bytes()

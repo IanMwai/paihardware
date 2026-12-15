@@ -58,3 +58,9 @@ def test_exclusions_file_formats(tmp_path):
     p.write_text("exclude:\n  run_a: because\n")
     assert load_exclusions(p) == {"run_a": "because"}
     assert load_exclusions(tmp_path / "missing.yaml") == {}
+
+
+def test_local_test_folder_is_not_listed_as_a_run(tmp_path):
+    (tmp_path / "test" / "some_test_run").mkdir(parents=True)
+    tables = build_index(tmp_path)
+    assert tables["excluded"] == [] and tables["index"] == []
